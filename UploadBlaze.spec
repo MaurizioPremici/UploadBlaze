@@ -24,7 +24,7 @@ collection = COLLECT(exe, analysis.binaries, analysis.datas, strip=False, upx=Fa
 if sys.platform == 'darwin':
     app = BUNDLE(collection, name='UploadBlaze.app', icon=icon,
                  bundle_identifier='app.uploadblaze.desktop',
-                 info_plist={'CFBundleShortVersionString':'1.0.0', 'CFBundleVersion':'1',
+                 info_plist={'CFBundleShortVersionString':'1.0.1', 'CFBundleVersion':'2',
                              'NSHighResolutionCapable':True,
                              'NSDocumentsFolderUsageDescription':'Select files to prepare your backup.',
                              'NSDesktopFolderUsageDescription':'Read selected files and save prepared backup archives.'})

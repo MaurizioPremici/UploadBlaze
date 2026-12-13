@@ -345,3 +345,51 @@ def test_temporary_snapshots_are_cleaned_after_cancel(service):
         upload(service)
     assert observed and all(not path.exists() for path in observed)
     assert Path(meta['path']).exists()
+
+
+def test_sequential_staging_requires_space_for_one_file(service, monkeypatch):
+    api, first, state, cancel = service
+    other = Path(first['path']).with_name('second.7z')
+    other.write_bytes(Path(first['path']).read_bytes())
+    second = first | {'path': str(other)}
+    monkeypatch.setattr(cloud, 'clone_snapshot', lambda *args: False)
+    paths = []
+    original = api.bucket.upload_local_file
+
+    def inspect(**kwargs):
+        assert not any(path.exists() for path in paths)
+        private = Path(kwargs['local_file'])
+        assert list(private.parent.iterdir()) == [private]
+        paths.append(private)
+        return original(**kwargs)
+
+    api.bucket.upload_local_file = inspect
+    result = cloud.upload_files([first, second], CONFIG, 'SECRET', str(state), cancel, lambda *args: None)
+    assert result['uploaded'] == 2 and len(paths) == 2
+    assert not any(path.exists() for path in paths)
+
+
+def test_out_of_space_is_reported_without_transfer_or_partials(service, monkeypatch):
+    from blaze_core import storage
+    api, meta, state, cancel = service
+    monkeypatch.setattr(cloud, 'clone_snapshot', lambda *args: False)
+    monkeypatch.setattr(storage.shutil, 'disk_usage', lambda path: SimpleNamespace(free=0))
+    with pytest.raises(cloud.CloudError, match='Insufficient disk space'):
+        upload(service)
+    assert not api.bucket.calls and Path(meta['path']).exists()
+    assert not any(json.loads(p.read_text())['pending'] for p in state.glob('*.json'))
+
+
+def test_apfs_clone_is_an_independent_snapshot(tmp_path):
+    import os
+    from blaze_core.storage import clone_snapshot
+    first = tmp_path / 'original.7z'
+    target = tmp_path / 'private.7z'
+    first.write_bytes(b'ciphertext')
+    with first.open('rb') as f:
+        if not clone_snapshot(f.fileno(), target):
+            pytest.skip('APFS clone not available')
+    first.write_bytes(b'modified')
+    assert not os.path.samefile(first, target)
+    assert target.read_bytes() == b'ciphertext'
+    assert target.stat().st_mode & 0o777 == 0o600

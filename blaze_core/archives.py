@@ -1,15 +1,14 @@
 """Streaming local archives. Originals are never rewritten.
 
-Verification decrypts into a private system TemporaryFile, then streams every ZIP
-member for CRC validation. The temporary is always closed and removed; its disk
-space requirement is the size of the inner ZIP. No files are extracted into user
-input or output directories.
+New encrypted archives are compared directly with the original ZIP. Imported
+7z files use a private temporary file to check the decrypted ZIP's member CRCs.
 
 Cancellation is cooperative between I/O blocks. py7zr header parsing and AES key
 setup are synchronous; those small library operations cannot be interrupted.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import errno
 import hashlib
 import io
@@ -21,6 +20,8 @@ import tempfile
 import threading
 from typing import Callable
 import zipfile
+
+from .storage import SPACE_ERRORS, SpaceError, require_space
 
 import py7zr
 from py7zr.exceptions import PasswordRequired
@@ -130,6 +131,10 @@ def zip_files(paths: list[str], output_dir: str, cancel, progress: Progress) -> 
             check_cancel(cancel)
         _publish(part, final)
         return str(final)
+    except OSError as exc:
+        if exc.errno in SPACE_ERRORS:
+            raise SpaceError('Insufficient disk space to create the ZIP. Free space and retry.') from None
+        raise
     finally:
         target.close()
         part.unlink(missing_ok=True)
@@ -177,13 +182,10 @@ class _SourceReader(io.BufferedReader):
 
 
 class _HashSink(Py7zIO):
-    """Hash decrypted bytes into a privately owned seekable temporary file.
-
-    The caller owns and closes the temporary even if py7zr raises mid-extraction.
-    py7zr's output close hook must not close it before ZIP validation completes.
-    """
-    def __init__(self, plaintext, expected, cancel, progress):
+    """Compare with the read-only original ZIP or spool an imported one for CRC checks."""
+    def __init__(self, plaintext, expected, cancel, progress, *, compare=False):
         self.plaintext = plaintext
+        self.compare = compare
         self.expected = expected
         self.cancel = cancel
         self.progress = progress
@@ -194,7 +196,12 @@ class _HashSink(Py7zIO):
         check_cancel(self.cancel)
         if self.count + len(data) > self.expected:
             raise ValueError('The protected member exceeds its declared size.')
-        written = self.plaintext.write(data)
+        if self.compare:
+            if self.plaintext.read(len(data)) != data:
+                raise ArchiveChangedError('Decrypted bytes do not match the source ZIP.')
+            written = len(data)
+        else:
+            written = self.plaintext.write(data)
         if written != len(data):
             raise OSError(errno.EIO, 'Incomplete write to the private verification temporary file.')
         self.digest.update(data)
@@ -242,12 +249,11 @@ class _HashFactory(WriterFactory):
 
 
 def verify_protected(path: str, password: str, cancel, progress: Progress) -> dict:
-    """Verify AES/header encryption, one safe ZIP member, CRC, size and SHA-256.
+    """Import a protected archive and validate its decrypted ZIP using private storage."""
+    return _verify_protected(path, password, cancel, progress)
 
-    Metadata describes current bytes; it is not proof of the archive's creator.
-    The decrypted ZIP uses a private system temporary file for full member CRC
-    validation; it is closed and removed on success, failure, and cancellation.
-    """
+
+def _verify_protected(path, password, cancel, progress, original=None, source_name=None):
     check_cancel(cancel)
     if not password:
         raise ValueError('Enter an encryption password.')
@@ -284,8 +290,18 @@ def verify_protected(path: str, password: str, cancel, progress: Progress) -> di
                     raise ValueError('The archive must use the UploadBlaze COPY and AES-256 profile.')
                 if member.uncompressed < 22:
                     raise ValueError('The protected ZIP member is too small.')
-                with tempfile.TemporaryFile(mode='w+b', prefix='uploadblaze-verify-') as plaintext:
-                    sink = _HashSink(plaintext, member.uncompressed, cancel, progress)
+                if original is None:
+                    require_space(tempfile.gettempdir(), member.uncompressed, 'checking the imported ZIP')
+                    destination = tempfile.TemporaryFile(mode='w+b', prefix='uploadblaze-verify-')
+                else:
+                    if member.filename != source_name:
+                        raise ArchiveChangedError('The protected member has a different filename.')
+                    if os.fstat(original.fileno()).st_size != member.uncompressed:
+                        raise ArchiveChangedError('Decrypted size does not match the source ZIP.')
+                    destination = nullcontext(original)
+                with destination as plaintext:
+                    sink = _HashSink(plaintext, member.uncompressed, cancel, progress,
+                                     compare=original is not None)
                     factory = _HashFactory(member.filename, sink)
                     archive.extractall(factory=factory)
                     sink.validate()
@@ -305,7 +321,7 @@ def verify_protected(path: str, password: str, cancel, progress: Progress) -> di
             if _identity(stream) != identity or outer.digest() != initial_hash.digest():
                 raise ArchiveChangedError('The protected archive changed during verification. Retry with a stable file.')
             return {'path': str(source), 'sha256': outer.hexdigest(), 'size': identity[2], 'source_sha256': sink.digest.hexdigest()}
-    except (Cancelled, ArchiveChangedError):
+    except (Cancelled, ArchiveChangedError, SpaceError):
         raise
     except OSError as exc:
         if exc.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', errno.ENOSPC)):
@@ -331,6 +347,20 @@ def protect_zip(path: str, password: str, output_dir: str, cancel, progress: Pro
             _validate_zip(raw, cancel, progress)
             if _identity(raw) != identity:
                 raise ValueError('The source changed during ZIP validation.')
+            existing = Path(output_dir).absolute() / (source.stem + '.7z')
+            if existing.exists():
+                # A retry may find a completed archive from an interrupted batch.
+                # Only reuse it if the password, inner name and every ZIP byte match.
+                try:
+                    verified = _verify_protected(str(existing), password, cancel, progress, raw, source.name)
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f'{existing.name} already exists and could not be verified against '
+                                     'this ZIP. Check the password or move the existing file. '
+                                     'Nothing was overwritten.') from exc
+                if _identity(raw) != identity:
+                    raise ArchiveChangedError('The source ZIP changed during verification.')
+                return verified
+            require_space(output_dir, identity[2] + 65536, 'the encrypted archive')
             final, part, target = _output(output_dir, source.stem, '.7z')
             with _SourceReader(raw, cancel, progress, identity[2]) as stream:
                 with target, py7zr.SevenZipFile(target, 'w', password=password, header_encryption=True,
@@ -340,13 +370,22 @@ def protect_zip(path: str, password: str, output_dir: str, cancel, progress: Pro
                 if _identity(stream) != identity:
                     raise ValueError('The source changed during encryption.')
                 expected = stream.digest.hexdigest()
-            verified = verify_protected(str(part), password, cancel, progress)
+            with _open_regular(source) as original:
+                if _identity(original) != identity:
+                    raise ArchiveChangedError('The source ZIP changed before verification.')
+                verified = _verify_protected(str(part), password, cancel, progress, original, source.name)
+                if _identity(original) != identity:
+                    raise ArchiveChangedError('The source ZIP changed during verification.')
             if verified['source_sha256'] != expected:
                 raise ValueError('Decrypted bytes do not match the source ZIP.')
             check_cancel(cancel)
             _publish(part, final)
             verified['path'] = str(final)
             return verified
+    except OSError as exc:
+        if exc.errno in SPACE_ERRORS:
+            raise SpaceError('Insufficient disk space for encryption. Free space and retry.') from None
+        raise
     finally:
         if target is not None:
             target.close()

@@ -276,6 +276,12 @@ class Controller(QObject):
             return
         def work(cancel, progress):
             from .archives import protect_zip, verify_protected, check_cancel
+            from .storage import require_space
+            new_outputs = [Path(p) for p in paths if Path(p).suffix.lower() == '.zip'
+                           and not (self.output_dir / (Path(p).stem + '.7z')).exists()]
+            if new_outputs:
+                total_bytes = sum(p.stat().st_size + 65536 for p in new_outputs)
+                require_space(self.output_dir, total_bytes, 'the selected encrypted archives')
             for index, path in enumerate(paths):
                 check_cancel(cancel)
                 def part(done, total, message):

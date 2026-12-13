@@ -9,6 +9,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtQml import QQmlApplicationEngine
 
+from . import __version__
 from .controller import Controller
 
 
@@ -16,7 +17,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName('UploadBlaze')
     app.setOrganizationName('UploadBlaze')
-    app.setApplicationVersion('1.0.0')
+    app.setApplicationVersion(__version__)
     root = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent.parent))
     app.setWindowIcon(QIcon(str(root / 'UploadBlazeContent/assets/cloud-logo.svg')))
     state = Path(os.environ.get('UPLOADBLAZE_STATE_DIR') or QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))

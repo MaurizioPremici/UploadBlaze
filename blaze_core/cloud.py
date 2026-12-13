@@ -7,7 +7,7 @@ a remote download verification. Original local and remote files are never delete
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -22,6 +22,7 @@ from b2sdk.v2 import AbstractProgressListener, B2Api, B2HttpApiConfig, InMemoryA
 
 from .archives import Cancelled, check_cancel
 from .settings import validate_config
+from .storage import SPACE_ERRORS, SpaceError, clone_snapshot, require_space
 
 
 class CloudError(RuntimeError):
@@ -82,7 +83,7 @@ def check_connection(config: dict, key: str, cancel) -> dict:
     return dict(bucket=bucket.name, status='Private bucket and required key permissions verified.')
 
 
-def _fingerprint(meta, cancel, snapshot=None):
+def _fingerprint(meta, cancel, progress=None):
     try:
         path = Path(meta['path'])
         expected = meta['sha256']
@@ -99,26 +100,18 @@ def _fingerprint(meta, cancel, snapshot=None):
         # Opening the final component without following links and checking the
         # descriptor prevents a raced FIFO/symlink replacement from being read.
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-        with ExitStack() as stack:
-            stream = stack.enter_context(os.fdopen(os.open(path, flags), 'rb'))
+        with os.fdopen(os.open(path, flags), 'rb') as stream:
             opened = os.fstat(stream.fileno())
             if not stat.S_ISREG(opened.st_mode) or opened.st_size != size:
                 raise CloudError('A protected file changed after verification. Verify it again before uploading.')
-            output = None
-            if snapshot is not None:
-                fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                output = stack.enter_context(os.fdopen(fd, 'wb'))
             while chunk := stream.read(1024 * 1024):
                 check_cancel(cancel)
                 length += len(chunk)
                 sha256.update(chunk)
                 sha1.update(chunk)
-                if output is not None:
-                    output.write(chunk)
+                if progress:
+                    progress(length, size, f'Checking {path.name}')
             check_cancel(cancel)
-            if output is not None:
-                output.flush()
-                os.fsync(output.fileno())
         if length != size or sha256.hexdigest() != expected:
             raise CloudError('A protected file changed after verification. Verify it again before uploading.')
         return dict(path=identity_path, name=path.name, size=size, sha256=expected,
@@ -182,31 +175,58 @@ class _Progress(AbstractProgressListener):
             check_cancel(self.cancel)
 
 
+@contextmanager
+def _verified_snapshot(fingerprint, cancel, progress):
+    """Keep exactly one independent, verified encrypted file accessible to B2."""
+    with tempfile.TemporaryDirectory(prefix='uploadblaze-protected-') as staging:
+        target = Path(staging) / 'payload.7z'
+        try:
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+            with os.fdopen(os.open(fingerprint['path'], flags), 'rb') as source:
+                opened = os.fstat(source.fileno())
+                if not stat.S_ISREG(opened.st_mode) or opened.st_size != fingerprint['size']:
+                    raise CloudError('Protected file changed. Verify it again before uploading.')
+                check_cancel(cancel)
+                if not clone_snapshot(source.fileno(), target):
+                    require_space(staging, opened.st_size, 'a private upload copy')
+                    with os.fdopen(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
+                        while block := source.read(1024 * 1024):
+                            check_cancel(cancel)
+                            if out.tell() + len(block) > opened.st_size:
+                                raise CloudError('Protected file changed while preparing the upload.')
+                            out.write(block)
+                            progress(out.tell(), opened.st_size, f"Preparing {fingerprint['name']}")
+                        out.flush()
+                        os.fsync(out.fileno())
+            metadata = fingerprint | {'path': str(target)}
+            _fingerprint(metadata, cancel, progress)
+        except SpaceError as exc:
+            raise CloudError(str(exc)) from None
+        except OSError as exc:
+            if exc.errno in SPACE_ERRORS:
+                raise CloudError('Insufficient disk space for the private upload copy. '
+                                 'Free space and retry. The original is unchanged.') from None
+            raise CloudError('Could not prepare the private upload copy. Check file access and retry.') from None
+        yield metadata
+
+
 def upload_files(files: list[dict], config: dict, key: str, state_dir: str,
                  cancel, progress) -> dict:
     check_cancel(cancel)
     if not files:
         raise CloudError('Select verified protected files before uploading.')
-    # No SDK operation sees the mutable source path. Every snapshot is fully
-    # copied and verified against the protection metadata before authorization.
-    with tempfile.TemporaryDirectory(prefix='uploadblaze-protected-') as staging:
-        snapshots = {}
-        fingerprints = []
-        for index, meta in enumerate(files):
-            snapshot = str(Path(staging) / f'{index}.7z')
-            fingerprint = _fingerprint(meta, cancel, snapshot=snapshot)
-            if fingerprint['path'] in snapshots:
-                raise CloudError('Duplicate local files are not allowed in an upload job.')
-            snapshots[fingerprint['path']] = snapshot
-            fingerprints.append(fingerprint)
-        fingerprints.sort(key=lambda fingerprint: fingerprint['path'])
-        names = [fingerprint['name'] for fingerprint in fingerprints]
-        if len(names) != len(set(names)):
-            raise CloudError('Each selected archive must have a unique filename before uploading.')
-        return _upload_snapshots(fingerprints, snapshots, config, key, state_dir, cancel, progress)
+    # Check every source before authorization. The SDK only reads the frozen
+    # snapshot, checked separately immediately before each actual transfer.
+    fingerprints = [_fingerprint(meta, cancel, progress) for meta in files]
+    if len({f['path'] for f in fingerprints}) != len(fingerprints):
+        raise CloudError('Duplicate local files are not allowed in an upload job.')
+    if len({f['name'] for f in fingerprints}) != len(fingerprints):
+        raise CloudError('Each selected archive must have a unique filename before uploading.')
+    fingerprints.sort(key=lambda f: f['path'])
+    return _upload_snapshots(fingerprints, config, key, state_dir, cancel, progress)
 
 
-def _upload_snapshots(fingerprints, snapshots, config, key, state_dir, cancel, progress):
+def _upload_snapshots(fingerprints, config, key, state_dir, cancel, progress):
     api, bucket, clean = _connect(config, key, cancel)
     identity = dict(key_id=clean['key_id'], bucket_id=bucket.id_, prefix=clean['prefix'],
                     files=fingerprints)
@@ -231,12 +251,9 @@ def _upload_snapshots(fingerprints, snapshots, config, key, state_dir, cancel, p
     for index, fingerprint in enumerate(fingerprints):
         check_cancel(cancel)
         slot = str(index)
-        snapshot_metadata = fingerprint | {'path': snapshots[fingerprint['path']]}
         # Preserve the archive name so it remains recognizable in Backblaze.
         remote_name = journal['prefix'] + fingerprint['name']
         try:
-            # Re-read the private snapshot, never reopen the original source.
-            _fingerprint(snapshot_metadata, cancel)
             existing_id = journal['completed'].get(slot) or journal['pending'].get(slot)
             if existing_id:
                 _confirmed(api, bucket, remote_name, fingerprint, existing_id, cancel)
@@ -251,22 +268,23 @@ def _upload_snapshots(fingerprints, snapshots, config, key, state_dir, cancel, p
                         skipped += 1
                         break
             if not existing_id:
-                journal['pending'][slot] = None
-                _write_journal(journal_path, journal)
-                listener = _Progress(cancel, progress, done, total, fingerprint['name'])
-                result = bucket.upload_local_file(local_file=snapshot_metadata['path'], file_name=remote_name,
-                    sha1_sum=fingerprint['sha1'], file_info={'uploadblaze_sha256': fingerprint['sha256']},
-                    content_type='application/x-7z-compressed', progress_listener=listener)
-                # Save the received version before confirmation so interrupted confirmation is recoverable.
-                journal['pending'][slot] = result.id_
-                _write_journal(journal_path, journal)
-                check_cancel(cancel)
-                try:
-                    _fingerprint(snapshot_metadata, cancel)
-                except CloudError:
-                    raise CloudError('Upload is unconfirmed: the protected upload snapshot changed during transfer.') from None
-                existing_id = _confirmed(api, bucket, remote_name, fingerprint, result.id_, cancel)
-                uploaded += 1
+                with _verified_snapshot(fingerprint, cancel, progress) as snapshot_metadata:
+                    journal['pending'][slot] = None
+                    _write_journal(journal_path, journal)
+                    listener = _Progress(cancel, progress, done, total, fingerprint['name'])
+                    result = bucket.upload_local_file(local_file=snapshot_metadata['path'], file_name=remote_name,
+                        sha1_sum=fingerprint['sha1'], file_info={'uploadblaze_sha256': fingerprint['sha256']},
+                        content_type='application/x-7z-compressed', progress_listener=listener)
+                    # Save the received version before confirmation so interrupted confirmation is recoverable.
+                    journal['pending'][slot] = result.id_
+                    _write_journal(journal_path, journal)
+                    check_cancel(cancel)
+                    try:
+                        _fingerprint(snapshot_metadata, cancel)
+                    except CloudError:
+                        raise CloudError('Upload is unconfirmed: the protected upload snapshot changed during transfer.') from None
+                    existing_id = _confirmed(api, bucket, remote_name, fingerprint, result.id_, cancel)
+                    uploaded += 1
             journal['completed'][slot] = existing_id
             journal['pending'].pop(slot, None)
             _write_journal(journal_path, journal)

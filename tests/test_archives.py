@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -363,3 +364,51 @@ def test_content_change_even_with_restored_mtime_is_rejected(tmp_path):
     with pytest.raises(ValueError, match='changed during verification'):
         archives.verify_protected(str(path), 'correct password', threading.Event(), content_update)
     assert changed
+
+
+def test_new_protection_compares_stream_without_another_plaintext_file(tmp_path, monkeypatch):
+    source = zipped(tmp_path)
+    before = digest(source)
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail('A newly encrypted ZIP should not be copied to temporary storage')
+    monkeypatch.setattr(archives.tempfile, 'TemporaryFile', unexpected_copy)
+    verified = archives.protect_zip(str(source), 'test password', str(tmp_path), threading.Event(), noop)
+    assert verified['source_sha256'] == before == digest(source)
+    assert not list(tmp_path.glob('.uploadblaze-*.part'))
+
+
+def test_rejects_insufficient_output_space_before_creating_a_part(tmp_path, monkeypatch):
+    from blaze_core import storage
+    source = zipped(tmp_path)
+    before = digest(source)
+    monkeypatch.setattr(storage.shutil, 'disk_usage', lambda path: SimpleNamespace(free=0))
+    with pytest.raises(ValueError, match='Insufficient disk space'):
+        archives.protect_zip(str(source), 'test password', str(tmp_path), threading.Event(), noop)
+    assert list(tmp_path.iterdir()) == [source] and digest(source) == before
+
+
+def test_compare_sink_rejects_wrong_decrypted_bytes(tmp_path):
+    source = zipped(tmp_path)
+    with source.open('rb') as original:
+        sink = archives._HashSink(original, source.stat().st_size, threading.Event(), noop, compare=True)
+        with pytest.raises(archives.ArchiveChangedError):
+            sink.write(b'XX')
+
+
+def test_retry_reuses_matching_archive_and_rejects_changed_source(tmp_path):
+    source = zipped(tmp_path)
+    out = tmp_path / 'out'
+    token = threading.Event()
+    first = archives.protect_zip(str(source), 'correct password', str(out), token, noop)
+    archive = Path(first['path'])
+    initial = archive.stat()
+    assert archives.protect_zip(str(source), 'correct password', str(out), token, noop) == first
+    assert archive.stat().st_ino == initial.st_ino
+    with pytest.raises(ValueError, match='already exists'):
+        archives.protect_zip(str(source), 'wrong password', str(out), token, noop)
+    with zipfile.ZipFile(source, 'w') as new_zip:
+        new_zip.writestr('different', b'other')
+    with pytest.raises(ValueError, match='already exists'):
+        archives.protect_zip(str(source), 'correct password', str(out), token, noop)
+    assert archive.stat().st_mtime_ns == initial.st_mtime_ns
+    assert digest(archive) == first['sha256']
